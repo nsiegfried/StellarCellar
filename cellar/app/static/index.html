@@ -402,7 +402,7 @@ function homeSearch(){
 }
 
 async function tonight(){
-  const [p, h] = await Promise.all([api('picks'), api('home')]);
+  const [p, h, wl] = await Promise.all([api('picks'), api('home'), api('wines').catch(() => ({wines: []}))]);
   CUR = p.currency;
   const hero = p.under_high[0] || p.special[0] || p.under_low[0] || p.use_soon[0];
   const evening = new Date().getHours() >= 15;
@@ -443,6 +443,7 @@ async function tonight(){
     search,
     outCard,
     needsCard(h),
+    lowCard(wl),
     evening ? heroHtml + ask + actions : actions + heroHtml + ask,
     isWide() ? '' : glance,
     budgets,
@@ -455,6 +456,35 @@ async function tonight(){
   } else {
     view.innerHTML = main;
   }
+}
+
+// ---------- By wine / favorites ----------
+function lowCard(wl){
+  const low = (wl.wines || []).filter(w => w.low);
+  if (!low.length) return '';
+  return `<div class="card tap" onclick="location.hash='#/wines/low'"><div class="row"><div class="col"><div class="title">⭐ Running low on favorites</div><div class="sub">${low.slice(0, 3).map(w => esc(w.label) + ' · ' + (w.count ? w.count + ' left' : 'out')).join('<br>')}${low.length > 3 ? `<br>and ${low.length - 3} more` : ''}</div></div><span class="sub">›</span></div></div>`;
+}
+async function toggleFav(wineId, fav, btn){
+  try { await api(`wine/${wineId}/favorite`, {method:'POST', body: JSON.stringify({favorite: fav})}); }
+  catch (e) { toast(e.message); return; }
+  if (btn && btn.id === 'favBtn') { btn.textContent = fav ? '★ Favorite' : '☆ Mark favorite'; btn.setAttribute('onclick', `toggleFav(${wineId}, ${!fav}, this)`); toast(fav ? 'Starred. You\'ll see it on Home when it runs low.' : 'Removed from favorites.'); }
+  else route();
+}
+async function winesPage(filter){
+  filter = ['fav', 'low'].includes(filter) ? filter : 'all';
+  const d = await api('wines');
+  topbar('By wine', {back:'#/cellar'});
+  const list = d.wines.filter(w => filter === 'all' ? (w.count > 0 || w.favorite || w.incoming > 0) : filter === 'fav' ? w.favorite : w.low);
+  const chip = (f, label) => `<button class="chip ${filter === f ? 'on' : ''}" onclick="replaceHash('#/wines/${f}')">${label}</button>`;
+  const lowN = d.wines.filter(w => w.low).length, favN = d.wines.filter(w => w.favorite).length;
+  view.innerHTML = `
+    <div class="chips">${chip('all', 'All')}${chip('fav', `★ Favorites ${favN}`)}${chip('low', `Running low ${lowN}`)}</div>
+    <div class="sub" style="margin:0 0 10px">Fewest bottles first. A favorite is running low at ${d.low_at} or fewer. Bottles held for others don't count.</div>
+    ${list.length ? list.map(w => `<div class="card row">
+        <button class="ghost" aria-label="${w.favorite ? 'Remove favorite' : 'Mark favorite'}" style="min-width:48px;min-height:48px;padding:0;font-size:22px;border:none;color:${w.favorite ? 'var(--wine)' : 'inherit'}" onclick="toggleFav(${w.wine_id}, ${!w.favorite})">${w.favorite ? '★' : '☆'}</button>
+        <div class="col tap" style="flex:1" onclick="location.hash='#/bottle/${esc(w.code)}'"><div class="title">${esc(w.label)}</div><div class="sub">${w.score != null ? w.score + ' points' : ''}${w.incoming ? (w.score != null ? ' · ' : '') + w.incoming + ' on order' : ''}</div></div>
+        <div style="text-align:right"><div class="title" style="color:${w.low ? 'var(--wine)' : 'inherit'}">${w.count || 'Out'}</div>${w.low ? `<button class="chip" style="margin-top:4px" onclick="location.hash='#/add/more/${esc(w.code)}'">＋ Add</button>` : ''}</div>
+      </div>`).join('') : `<div class="card empty">${filter === 'low' ? 'No favorites are running low.' : filter === 'fav' ? 'No favorites yet. Tap ☆ on a wine to star it.' : 'No wines yet.'}</div>`}`;
 }
 
 // ---------- Out tonight ----------
@@ -682,6 +712,7 @@ async function cellar(){
   view.innerHTML = `
     <input id="q" placeholder="Search producer or wine" oninput="searchDebounced()"><div id="results"></div>
     ${total === 0 ? '<div class="card empty">No bottles yet. Tap + to add your first, or Scan to read a label.</div>' : ''}
+    <div class="card tap row" onclick="location.hash='#/wines'"><div class="col"><div class="title">🍷 By wine</div><div class="sub">How many of each are left; star your favorites</div></div><span class="sub">›</span></div>
     <div class="card tap row" onclick="location.hash='#/map'"><div class="title">🌍 Where your wines come from</div><span class="sub">›</span></div>
     <div class="card tap row" onclick="location.hash='#/windows'"><div class="col"><div class="title">🗓️ Recheck drinking windows</div><div class="sub">Claude reviews every wine; you approve changes</div></div><span class="sub">›</span></div>
     <h2>Places</h2>
@@ -709,21 +740,24 @@ async function addPlace(){
 
 // ---------- Add bottles ----------
 let pendingLabelFile = null;
-function addForm(){
+function addForm(moreCode){
   const y = new Date().getFullYear();
-  const slotNote = sessionStorage.getItem('addSlot');
-  topbar(slotNote ? 'Add a bottle at ' + slotNote : 'Add bottles', {back:'#/cellar', noGear:true});
+  window.__addWineId = null;
+  const slotNote = moreCode ? null : sessionStorage.getItem('addSlot');
+  topbar(moreCode ? 'Add more of this wine' : slotNote ? 'Add a bottle at ' + slotNote : 'Add bottles', {back: moreCode ? '#/bottle/' + moreCode : '#/cellar', noGear:true});
   view.innerHTML = `
-    <input type="file" id="labelFile" accept="image/*" capture="environment" style="display:none" onchange="scanLabelFile(this.files[0])">
+    <div id="moreNote"></div>
+    <div id="scanBox"><input type="file" id="labelFile" accept="image/*" capture="environment" style="display:none" onchange="scanLabelFile(this.files[0])">
     <button class="big ghost" onclick="labelFile.click()">📷 Photo the label to fill this in</button>
-    <div id="scanMsg" class="sub" style="margin:8px 0"></div>
+    <div id="scanMsg" class="sub" style="margin:8px 0"></div></div>
     <div class="card">
     <label>Producer *</label><input id="producer" placeholder="Château Example">
     <label>Wine name</label><input id="name" placeholder="Cuvée or vineyard">
     <div class="grid2"><div><label>Vintage</label><input id="vintage" type="number" placeholder="${y-3}"></div>
       <div><label>Color</label><select id="color"><option value="red">Red</option><option value="white">White</option><option value="rose">Rosé</option><option value="sparkling">Sparkling</option><option value="dessert">Dessert</option><option value="fortified">Fortified</option></select></div></div>
     <div class="grid2"><div><label>Region</label><input id="region" placeholder="Napa Valley"></div><div><label>Country</label><input id="country" placeholder="USA"></div></div>
-    <div class="grid2"><div><label>How many</label><input id="qty" type="number" value="1" min="1" max="24"></div>
+    <div class="grid2"><div><label>How many</label><input id="qty" type="number" value="1" min="1" max="24">
+      <div style="display:flex;gap:6px;margin:-6px 0 10px"><button type="button" class="chip" onclick="qty.value=1">1</button><button type="button" class="chip" onclick="qty.value=6">6</button><button type="button" class="chip" onclick="qty.value=12">12</button></div></div>
       <div><label>Price paid (each)</label><input id="price" type="number" step="0.01"></div></div>
     <div class="grid2"><div><label>Drink from (year)</label><input id="from" type="number"></div><div><label>Drink until (year)</label><input id="to" type="number"></div></div>
     <label>Place</label><select id="loc"></select>
@@ -734,7 +768,20 @@ function addForm(){
     ls.forEach(l => loc.add(new Option(l.holding ? l.name + ' (holding place)' : l.name, l.code)));
     loc.value = sessionStorage.getItem('addTo') || st.default_location_code; sessionStorage.removeItem('addTo');
   });
-  if (pendingLabelFile) { const f = pendingLabelFile; pendingLabelFile = null; scanLabelFile(f); }
+  if (moreCode) prefillMore(moreCode);
+  else if (pendingLabelFile) { const f = pendingLabelFile; pendingLabelFile = null; scanLabelFile(f); }
+}
+// "Add more of this wine": same wine record (by id), so a case adds to the existing wine with no retyping
+async function prefillMore(code){
+  let b; try { b = await api('bottle/' + code); } catch (e) { document.getElementById('moreNote').innerHTML = `<div class="card empty">${esc(e.message)}</div>`; return; }
+  window.__addWineId = b.wine_id;
+  document.getElementById('scanBox').style.display = 'none';
+  document.getElementById('moreNote').innerHTML = `<div class="card"><div class="sub">Adding bottles to</div><div class="title">${esc(b.label)}</div><div class="sub">${b.siblings_in_cellar ? `${b.siblings_in_cellar} in the cellar now. ` : ''}Each new bottle gets its own label.</div></div>`;
+  producer.value = b.producer || ''; document.getElementById('name').value = b.name || ''; color.value = b.color || 'red';
+  document.getElementById('vintage').value = b.vintage ?? ''; region.value = b.region || ''; document.getElementById('country').value = b.country || '';
+  ['producer','name','vintage','color','region','country'].forEach(id => { const el = document.getElementById(id); el.disabled = true; el.style.opacity = .6; });
+  if (b.purchase_price != null) document.getElementById('price').value = b.purchase_price;
+  special.checked = !!b.special_occasion;
 }
 async function downsize(file, maxEdge = 1600){
   const bmp = await createImageBitmap(file);
@@ -753,7 +800,7 @@ async function scanLabelFile(file){
   const msg = document.getElementById('scanMsg');
   try {
     const d = await readLabel(file, 'scanMsg');
-    producer.value = d.producer; name.value = d.name; region.value = d.region; color.value = d.color;
+    producer.value = d.producer; document.getElementById('name').value = d.name; region.value = d.region; color.value = d.color;
     document.getElementById('country').value = d.country || '';
     window.__labelWin = (d.drink_from || d.drink_to) ? [d.drink_from || null, d.drink_to || null] : null;
     document.getElementById('vintage').value = d.vintage ?? '';
@@ -771,21 +818,28 @@ async function saveBottles(){
   btn.disabled = true; btn.textContent = 'Saving…';
   const lw = window.__labelWin;
   const fromLabel = !!lw && num('from') === lw[0] && num('to') === lw[1];
-  const body = {window_from_label: fromLabel, producer: producer.value, name: name.value, vintage: num('vintage'), color: color.value, region: region.value, country: document.getElementById('country').value,
+  const body = {window_from_label: fromLabel, producer: producer.value, name: document.getElementById('name').value, vintage: num('vintage'), color: color.value, region: region.value, country: document.getElementById('country').value,
     quantity: num('qty') || 1, purchase_price: num('price'), drink_from: num('from'), drink_to: num('to'),
-    location_code: document.getElementById('loc').value || null, special_occasion: special.checked};
+    location_code: document.getElementById('loc').value || null, special_occasion: special.checked, wine_id: window.__addWineId || null};
   try {
     const r = await api('bottles', {method:'POST', body: JSON.stringify(body)});
     const n = r.codes.length;
     const addSlot = sessionStorage.getItem('addSlot'); sessionStorage.removeItem('addSlot');
     if (addSlot && body.location_code) {
       try { await api(`bottle/${r.codes[0]}/slot`, {method:'POST', body: JSON.stringify({location_code: body.location_code, slot: addSlot})}); } catch (_) {}
+      toast(`Saved ${n} × ${r.wine}; the first one is at ${addSlot}.`, `Print ${n} label${n>1?'s':''}`, () => printLabels(r.codes));
+      if (n > 1 && await choose(`Put the other ${n - 1} away now?`, [{label: 'Yes, one by one', sub: 'Tap a spot for each bottle', value: true}, {label: 'Later', sub: 'They wait under "Slot not recorded"', value: false}])) return startPutAway(r.codes.slice(1), r.wine, body.location_code);
       go(`#/location/${body.location_code}/find/${r.codes[0]}`);
-      toast(`Saved ${n} × ${r.wine}${n > 1 ? `; first one at ${addSlot}, the rest under "Slot not recorded"` : ` at ${addSlot}`}.`, `Print ${n} label${n>1?'s':''}`, () => printLabels(r.codes));
       return;
     }
-    go('#/bottle/' + r.codes[0]);
     toast(`Saved ${n} × ${r.wine}.`, `Print ${n} label${n>1?'s':''}`, () => printLabels(r.codes));
+    if (n > 1) {
+      const how = await choose(`Saved ${n} × ${r.wine}`, [
+        {label: 'Put them away one by one', sub: 'Tap a spot for each bottle. They can go in different places.', value: 'put'},
+        {label: 'Later', sub: 'They wait in Needs a Home; shelve them from Home', value: 'later'}]);
+      if (how === 'put') return startPutAway(r.codes, r.wine, body.location_code);
+    }
+    go('#/bottle/' + r.codes[0]);
   } catch (e) { document.getElementById('addMsg').innerHTML = `<p class="sub">${esc(e.message)}</p>`; btn.disabled = false; btn.textContent = 'Save'; }
 }
 
@@ -809,6 +863,7 @@ async function bottle(code){
       <div class="meta" style="margin:10px 0 14px">${whereLink}${b.journal.find(j => j.score != null) ? `<span>${scoreTag(b.journal.find(j => j.score != null).score)} ${esc(b.journal.find(j => j.score != null).taster)}</span>` : ''}</div>
       ${inCellar ? `<div class="grid2"><button class="big" id="drinkBtn" onclick="drink('${esc(code)}', ${b.reserved_for ? `'${esc(b.reserved_for)}'` : 'null'})">Drink this</button><button class="big ghost" id="giftBtn" onclick="giftBottle('${esc(code)}', ${b.reserved_for ? `'${esc(b.reserved_for)}'` : 'null'})">Gift this</button></div>` : incoming ? `<button class="big" id="arrBtn" onclick="arrived('${esc(code)}')">It arrived</button><div class="sub" style="text-align:center;margin-top:8px">On order. Not counted in the cellar yet.</div>` : ''}
     </div>
+    <div class="grid2" style="margin:0 0 12px"><button class="ghost" onclick="location.hash='#/add/more/${esc(code)}'">＋ Add more of this wine</button><button class="ghost" id="favBtn" onclick="toggleFav(${b.wine_id}, ${!b.favorite}, this)">${b.favorite ? '★ Favorite' : '☆ Mark favorite'}</button></div>
     ${(() => {
       const rows = [
         ['Paid', money(b.purchase_price, b.currency)],
@@ -1432,12 +1487,45 @@ function closeFridgeThen(parent){
 
 // place a bottle by tapping a slot
 let placingCode = null;
+// Put-away queue: several new bottles, placed one at a time (each can go in a different spot)
+function putQueue(){ try { return JSON.parse(sessionStorage.getItem('putAway') || 'null'); } catch (_) { return null; } }
+async function startPutAway(codes, label, locCode){
+  sessionStorage.removeItem('putAway');
+  const ls = await api('locations');
+  const racked = ls.filter(l => l.capacity);
+  let loc = racked.find(l => l.code === locCode)?.code || (racked.length === 1 ? racked[0].code : null);
+  if (!loc && racked.length > 1) loc = await choose('Put them in which fridge or rack?', racked.map(x => ({label: x.name, sub: `${x.count} of ${x.capacity} bottles`, value: x.code})));
+  if (!loc) { if (!racked.length) toast('No fridge or rack is set up with spots yet. The bottles are saved.'); return go('#/bottle/' + codes[0]); }
+  sessionStorage.setItem('putAway', JSON.stringify({codes, i: 0, loc, label, inFridge: loc === locCode}));
+  nextPutAway();
+}
+function nextPutAway(){
+  const q = putQueue(); if (!q) return;
+  if (q.i >= q.codes.length) {
+    sessionStorage.removeItem('putAway');
+    toast(`All ${q.codes.length} put away.`);
+    return go('#/location/' + q.loc + '/find/' + q.codes[q.codes.length - 1]);
+  }
+  placingCode = q.codes[q.i];
+  sessionStorage.setItem('placeFrom', '#/bottle/' + q.codes[0]);
+  go('#/location/' + q.loc + '/place/' + q.codes[q.i]);
+}
+function stopPutAway(){
+  const q = putQueue(); sessionStorage.removeItem('putAway'); placingCode = null;
+  if (!q) return;
+  const left = q.codes.length - q.i, where = q.inFridge ? 'under "Slot not recorded"' : 'in Needs a Home';
+  toast(`${q.codes.length - left} put away. The other ${left} ${left === 1 ? 'is' : 'are'} ${where}.`);
+  go('#/location/' + q.loc);
+}
 async function placeInFridge(bottleCode, locCode){ placingCode = bottleCode; sessionStorage.setItem('placeFrom', location.hash); location.hash = '#/location/' + locCode + '/place/' + bottleCode; }
 async function slotTapped(slot){
   const [, , locCode] = location.hash.split('/');
   try {
     const r = await api(`bottle/${placingCode}/slot`, {method:'POST', body: JSON.stringify({location_code: locCode, slot})});
-    toast(`${window.__placingLabel || 'Bottle'} placed ${r.slot ? 'at ' + r.slot + ' ' : ''}in ${r.location}.`); const code = placingCode; placingCode = null; const from = sessionStorage.getItem('placeFrom'); sessionStorage.removeItem('placeFrom');
+    toast(`${window.__placingLabel || 'Bottle'} placed ${r.slot ? 'at ' + r.slot + ' ' : ''}in ${r.location}.`); const code = placingCode; placingCode = null;
+    const q = putQueue();
+    if (q && q.codes[q.i] === code) { q.i++; sessionStorage.setItem('putAway', JSON.stringify(q)); return nextPutAway(); }
+    const from = sessionStorage.getItem('placeFrom'); sessionStorage.removeItem('placeFrom');
     if (sessionStorage.getItem('pickReturn')) { sessionStorage.removeItem('pickReturn'); finishTo('#/location/' + locCode + '/pick'); }
     else if (from && from.startsWith('#/location/' + locCode) && !from.includes('/place/')) finishTo('#/location/' + locCode + '/find/' + code);
     else finishTo(from && !from.includes('/place/') ? from : '#/bottle/' + code);
@@ -1529,7 +1617,8 @@ async function locationPage(code, mode, arg){
   if (l.layout) { placingCode = placing || null; fridge = renderFridge(l, {highlightCode: highlight, placing: !!placing, onSlot: 'slotTapped'}); }
   const unplaced = l.layout ? l.bottles.filter(b => !b.slot) : [];
   view.innerHTML = `
-    ${placing ? `<div class="banner" style="background:var(--wine)"><div>Where does the ${esc(placingLabel || 'bottle')} sit?<div class="sub" style="color:#fff;opacity:.9">Tap its spot on a rack, or skip to record the fridge only.</div></div><button onclick="slotTapped('')">Skip slot</button></div>` : ''}
+    ${placing ? (() => { const q = putQueue(); const inQ = q && q.codes[q.i] === placing;
+      return `<div class="banner" style="background:var(--wine)"><div>${inQ ? `Bottle ${q.i + 1} of ${q.codes.length}: where does it go?` : `Where does the ${esc(placingLabel || 'bottle')} sit?`}<div class="sub" style="color:#fff;opacity:.9">${inQ ? `${esc(placingLabel || q.label)}. Tap its spot, or skip to record the fridge only.` : 'Tap its spot on a rack, or skip to record the fridge only.'}</div></div><div style="display:flex;flex-direction:column;gap:6px"><button onclick="slotTapped('')">Skip slot</button>${inQ ? '<button class="ghost" style="background:transparent;color:#fff;border:1.5px solid rgba(255,255,255,.7)" onclick="stopPutAway()">Stop</button>' : ''}</div></div>`; })() : ''}
     ${fridge}
     ${placing ? '' : `
     <div class="grid2"><button onclick="putHere('${esc(code)}')">Scan bottles in</button><button class="ghost" onclick="addWineHere('${esc(code)}')">Add wine</button></div>
@@ -1781,7 +1870,7 @@ async function saveSettings(){
 }
 
 // ---------- Router ----------
-const TAB_FOR = {somm:'tonight', windows:'cellar', out:'tonight', home:'tonight', map:'cellar', regions:'cellar', list:'tonight', tonight:'tonight', cellar:'cellar', bottle:'cellar', edit:'cellar', held:'cellar', gifts:'cellar', location:'cellar', add:'cellar', scan:'scan', journal:'journal', settings:''};
+const TAB_FOR = {somm:'tonight', windows:'cellar', out:'tonight', home:'tonight', map:'cellar', regions:'cellar', list:'tonight', tonight:'tonight', cellar:'cellar', bottle:'cellar', edit:'cellar', held:'cellar', wines:'cellar', gifts:'cellar', location:'cellar', add:'cellar', scan:'scan', journal:'journal', settings:''};
 window.addEventListener('hashchange', () => {
   const s = window.__stack, cur = location.hash || '#/tonight';
   if (window.__replacing) { s[s.length - 1] = cur; window.__replacing = false; }
@@ -1800,12 +1889,13 @@ async function route(){
   try {
     if (page === 'scan') await scan();
     else if (page === 'cellar') await cellar();
-    else if (page === 'add') addForm();
+    else if (page === 'add') addForm(arg === 'more' ? (location.hash.split('/')[3] || '').toUpperCase() || null : null);
     else if (page === 'bottle' && arg) await bottle(arg.toUpperCase());
     else if (page === 'location' && arg) { const parts = location.hash.split('/'); await locationPage(arg.toUpperCase(), parts[3], parts[4] ? parts[4].toUpperCase() : null); }
     else if (page === 'settings') await settings();
     else if (page === 'edit' && arg) await editForm(arg.toUpperCase());
     else if (page === 'held') await heldPage();
+    else if (page === 'wines') await winesPage(arg);
     else if (page === 'map') await mapPage(arg === 'r' ? location.hash.split('/').slice(3).join('/') : null);
     else if (page === 'regions') await regionsPage();
     else if (page === 'windows') await windowsPage();

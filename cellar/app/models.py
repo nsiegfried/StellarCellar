@@ -19,6 +19,7 @@ class Wine(SQLModel, table=True):
     country: str = ""
     special_occasion: bool = False
     notes: str = ""
+    favorite: bool = False     # starred by the household; shows on "Running low" when few bottles are left
 
 
 class Location(SQLModel, table=True):

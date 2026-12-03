@@ -189,6 +189,37 @@ def parse_layout(loc: Location) -> Optional[dict]:
         return None
 
 
+def slot_on_layout(lay: Optional[dict], slot: str) -> bool:
+    """True if a stored slot (A-3, A-3B, or a bulk rack name) exists on this layout."""
+    if not slot:
+        return True
+    if not lay:
+        return False
+    mm = re.fullmatch(r"([A-Z0-9]{1,4})(?:-(\d{1,2})([A-C]?))?", slot.upper())
+    if not mm:
+        return False
+    rack = next((r for r in lay.get("racks", []) if str(r.get("name", "")).upper() == mm.group(1)), None)
+    if not rack:
+        return False
+    if mm.group(2) is None:
+        return bool(rack.get("bulk"))
+    deep = int(rack.get("deep", 1))
+    return 1 <= int(mm.group(2)) <= int(rack.get("across", 0)) and (not mm.group(3) or "ABC".index(mm.group(3)) < deep)
+
+
+def clear_lost_slots(session: Session, loc: Location) -> int:
+    """Bottles whose slot no longer exists (rack removed, made shallower or narrower) go to "Slot not recorded"
+    instead of sitting at a spot the fridge view never draws."""
+    lay = parse_layout(loc)
+    n = 0
+    for b in session.exec(select(Bottle).where(Bottle.location_id == loc.id, Bottle.slot != "")).all():
+        if not slot_on_layout(lay, b.slot):
+            b.slot = ""
+            session.add(b)
+            n += 1
+    return n
+
+
 def layout_capacity(loc: Location) -> Optional[int]:
     lay = parse_layout(loc)
     if not lay:
@@ -283,6 +314,7 @@ class AddBottles(BaseModel):
     drink_to: Optional[int] = None
     window_from_label: bool = False   # true when the years are Claude's label estimate, unchanged by the owner
     location_code: Optional[str] = None
+    wine_id: Optional[int] = None     # "Add more of this wine": attach to this wine exactly, no name matching
 
 
 class DrinkBody(BaseModel):
@@ -467,17 +499,22 @@ def scan_label(body: LabelScanBody):
 def add_bottles(body: AddBottles, session: Session = Depends(get_session)):
     if not 1 <= body.quantity <= 24:
         raise HTTPException(400, "Quantity must be between 1 and 24")
-    if not body.producer.strip():
+    if body.wine_id is None and not body.producer.strip():
         raise HTTPException(400, "Producer is required")
     loc = get_location_or_404(session, body.location_code or HOLDING_CODE)
 
-    wine = session.exec(
-        select(Wine).where(
-            Wine.producer == body.producer.strip(),
-            Wine.name == body.name.strip(),
-            Wine.vintage == body.vintage,
-        )
-    ).first()
+    if body.wine_id is not None:
+        wine = session.get(Wine, body.wine_id)
+        if not wine:
+            raise HTTPException(404, "That wine no longer exists")
+    else:
+        wine = session.exec(
+            select(Wine).where(
+                Wine.producer == body.producer.strip(),
+                Wine.name == body.name.strip(),
+                Wine.vintage == body.vintage,
+            )
+        ).first()
     if not wine:
         wine = Wine(
             producer=body.producer.strip(), name=body.name.strip(), vintage=body.vintage,
@@ -504,6 +541,52 @@ def add_bottles(body: AddBottles, session: Session = Depends(get_session)):
     return {"wine": label, "codes": codes}
 
 
+LOW_AT = 2  # a favorite with this many bottles or fewer counts as running low
+
+
+@app.get("/api/wines")
+def wines_by_count(session: Session = Depends(get_session)):
+    """One row per wine with how many unopened bottles are left, for the By wine page and Running low."""
+    rows = {}
+    for b in session.exec(select(Bottle).order_by(Bottle.id)).all():
+        r = rows.setdefault(b.wine_id, {"in_cellar": 0, "incoming": 0, "code": b.code, "cellar_code": None})
+        r["code"] = b.code  # latest bottle, so a wine we've run out of still opens somewhere
+        if b.status == "in_cellar" and not b.reserved_for:
+            r["in_cellar"] += 1
+            r["cellar_code"] = r["cellar_code"] or b.code
+        elif b.status == "incoming":
+            r["incoming"] += 1
+    best = {}
+    for t in session.exec(select(Tasting).where(Tasting.wine_id != None, Tasting.score != None)).all():  # noqa: E711
+        best[t.wine_id] = max(best.get(t.wine_id, 0), t.score)
+    out = []
+    for w in session.exec(select(Wine).where(Wine.id.in_(list(rows)))).all():
+        r = rows[w.id]
+        out.append({
+            "wine_id": w.id, "label": wine_label(w), "color": w.color, "favorite": w.favorite,
+            "count": r["in_cellar"], "incoming": r["incoming"], "code": r["cellar_code"] or r["code"],
+            "score": best.get(w.id),
+            "low": w.favorite and r["in_cellar"] <= LOW_AT,
+        })
+    out.sort(key=lambda x: (x["count"], x["label"].lower()))
+    return {"low_at": LOW_AT, "wines": out}
+
+
+class FavoriteBody(BaseModel):
+    favorite: bool
+
+
+@app.post("/api/wine/{wine_id}/favorite")
+def set_favorite(wine_id: int, body: FavoriteBody, session: Session = Depends(get_session)):
+    w = session.get(Wine, wine_id)
+    if not w:
+        raise HTTPException(404, "Wine not found")
+    w.favorite = body.favorite
+    session.add(w)
+    session.commit()
+    return {"wine_id": w.id, "favorite": w.favorite}
+
+
 @app.get("/api/bottle/{code}")
 def bottle_detail(code: str, session: Session = Depends(get_session)):
     b = get_bottle_or_404(session, code)
@@ -523,7 +606,7 @@ def bottle_detail(code: str, session: Session = Depends(get_session)):
         "journal": journal_for_wine(session, wine.id),
         "producer": wine.producer, "name": wine.name, "vintage": wine.vintage,
         "region": wine.region, "country": wine.country, "color": wine.color,
-        "special_occasion": wine.special_occasion,
+        "special_occasion": wine.special_occasion, "favorite": wine.favorite,
         "window_source": win.source if win else None,
         "purchase_price": b.purchase_price, "est_value": b.est_value, "currency": b.currency,
         "added_at": b.added_at.isoformat(),
@@ -1304,6 +1387,7 @@ def set_layout(code: str, body: LayoutBody, session: Session = Depends(get_sessi
     else:
         loc.layout = json.dumps(validate_layout(body.layout))
         loc.kind = body.kind if body.kind in ("fridge", "rack") else "fridge"
+        clear_lost_slots(session, loc)
     session.add(loc)
     session.commit()
     return {"ok": True, "layout": parse_layout(loc), "capacity": layout_capacity(loc), "kind": loc.kind}
@@ -1351,6 +1435,8 @@ def set_slot(code: str, body: SlotBody, session: Session = Depends(get_session))
 @app.get("/api/location/{code}")
 def location_detail(code: str, session: Session = Depends(get_session)):
     loc = get_location_or_404(session, code)
+    if loc.layout and clear_lost_slots(session, loc):
+        session.commit()
     bottles = session.exec(
         select(Bottle).where(Bottle.location_id == loc.id, Bottle.status == "in_cellar")
     ).all()

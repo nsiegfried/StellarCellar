@@ -327,3 +327,44 @@ def test_rack_orientation_pattern():
         r = client.post(f"/api/location/{loc['code']}/layout", json={"kind": "fridge", "layout": lay}).json()
         assert r["layout"]["racks"][0]["orient"] == "BNBBB"     # uppercased, padded with base-out
         assert r["layout"]["racks"][1]["orient"] == "NNN"       # junk dropped, trimmed to across
+
+
+def test_add_more_of_same_wine_by_id():
+    with TestClient(app) as client:
+        r = client.post("/api/bottles", json={"producer": "Case Buy", "name": "Cab", "vintage": 2021, "quantity": 1}).json()
+        b = client.get(f"/api/bottle/{r['codes'][0]}").json()
+        # producer typed differently on purpose: wine_id wins, no new wine is created
+        more = client.post("/api/bottles", json={"producer": "case buy ", "wine_id": b["wine_id"], "quantity": 12}).json()
+        assert len(more["codes"]) == 12 and more["wine"] == b["label"]
+        assert client.get(f"/api/bottle/{more['codes'][0]}").json()["siblings_in_cellar"] == 13
+        assert client.post("/api/bottles", json={"producer": "", "wine_id": 999999, "quantity": 1}).status_code == 404
+
+
+def test_wines_by_count_and_favorites():
+    with TestClient(app) as client:
+        r = client.post("/api/bottles", json={"producer": "Fav Low", "name": "Pinot", "vintage": 2022, "quantity": 2}).json()
+        client.post("/api/bottles", json={"producer": "Plenty", "name": "Zin", "vintage": 2020, "quantity": 9})
+        wid = client.get(f"/api/bottle/{r['codes'][0]}").json()["wine_id"]
+        assert client.post(f"/api/wine/{wid}/favorite", json={"favorite": True}).json()["favorite"] is True
+        d = client.get("/api/wines").json()
+        fav = next(w for w in d["wines"] if w["wine_id"] == wid)
+        assert fav["count"] == 2 and fav["low"] is True and fav["favorite"] is True
+        plenty = next(w for w in d["wines"] if w["label"].startswith("Plenty"))
+        assert plenty["low"] is False
+        counts = [w["count"] for w in d["wines"]]
+        assert counts == sorted(counts)
+        assert client.get(f"/api/bottle/{r['codes'][0]}").json()["favorite"] is True
+        assert client.post("/api/wine/999999/favorite", json={"favorite": True}).status_code == 404
+
+
+def test_slot_lost_after_layout_change_goes_to_not_recorded():
+    with TestClient(app) as client:
+        loc = client.post("/api/locations", json={"name": "Deep Fridge"}).json()["code"]
+        two = {"racks": [{"name": "B", "across": 6, "deep": 2}]}
+        client.post(f"/api/location/{loc}/layout", json={"layout": two})
+        r = client.post("/api/bottles", json={"producer": "Alpha Test", "quantity": 2, "location_code": loc}).json()
+        assert client.post(f"/api/bottle/{r['codes'][0]}/slot", json={"location_code": loc, "slot": "B-1B"}).json()["ok"]
+        assert client.post(f"/api/bottle/{r['codes'][1]}/slot", json={"location_code": loc, "slot": "B-2"}).json()["ok"]
+        client.post(f"/api/location/{loc}/layout", json={"layout": {"racks": [{"name": "B", "across": 6, "deep": 1}]}})
+        slots = {b["code"]: b["slot"] for b in client.get(f"/api/location/{loc}").json()["bottles"]}
+        assert slots[r["codes"][0]] == "" and slots[r["codes"][1]] == "B-2"
